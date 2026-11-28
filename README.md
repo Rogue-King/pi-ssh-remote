@@ -58,7 +58,7 @@ Tunnel mode forwards remote services to localhost while returning Pi's tools to 
 pi install npm:pi-ssh-remote
 ```
 
-Requires Node.js 20+. The remote server must provide Bash, SFTP, and GNU `timeout`.
+Requires Node.js 20+. POSIX servers need Bash, SFTP, and GNU `timeout`; native Windows servers need Microsoft OpenSSH with SFTP and Windows PowerShell (`powershell.exe`).
 
 ## Quick start
 
@@ -80,6 +80,31 @@ Return to local tools with:
 ```text
 /remote disconnect
 ```
+
+### Native Windows SSH targets
+
+For Windows mode, install this Git branch rather than the upstream npm package:
+
+```bash
+pi install git:github.com/Rogue-King/pi-ssh-remote@windows-remote
+```
+
+```text
+/remote ssh --windows USER@HOST
+/remote cd C:\Users\USER\My Project
+/remote exec Get-ChildItem | Select-Object -First 10
+```
+
+The endpoint remembers Windows mode. For a saved endpoint, run `/remote config platform windows`
+followed by `/remote reconnect`. Use `/remote config platform posix` to switch it back.
+The `remote` tool also accepts `platform: "windows"` when connecting.
+
+Routed shell commands (including Pi's `bash` tool) run **Windows PowerShell** even
+if OpenSSH's default shell is `cmd.exe`. Use `/remote cd PATH` to persist a directory
+change. File tools use drive-letter paths and paths relative to the current workspace;
+Windows reads are text-only, and edits require UTF-8. UNC paths are not supported.
+For commands too long for `cmd.exe`, write a script file and run it by path. Stopping a
+tool call closes its SSH channel; the remote watchdog stops the command tree at the timeout.
 
 ### Server memory
 

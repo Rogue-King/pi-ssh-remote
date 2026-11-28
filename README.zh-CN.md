@@ -92,7 +92,7 @@ H100 训练机 (root@gpu-box.example.com:2202):/srv/project
 pi install npm:pi-ssh-remote
 ```
 
-本地要求 Node.js 20+。远程服务器需要提供 Bash、SFTP 和 GNU `timeout`。
+本地要求 Node.js 20+。POSIX 服务器需要 Bash、SFTP 和 GNU `timeout`；原生 Windows 服务器需要支持 SFTP 的 Microsoft OpenSSH 和 Windows PowerShell（`powershell.exe`）。
 
 ## 快速开始
 
@@ -122,6 +122,28 @@ pi install npm:pi-ssh-remote
 ```text
 /remote disconnect
 ```
+
+### 连接原生 Windows 主机
+
+使用 Windows 模式时，请安装此 Git 分支，而不是上游 npm 包：
+
+```bash
+pi install git:github.com/Rogue-King/pi-ssh-remote@windows-remote
+```
+
+```text
+/remote ssh --windows USER@HOST
+/remote cd C:\Users\USER\My Project
+/remote exec Get-ChildItem | Select-Object -First 10
+```
+
+插件会记住该主机的平台设置。已有主机可以先运行 `/remote config platform windows`，再运行
+`/remote reconnect`。使用 `/remote config platform posix` 可切换回 POSIX。连接时也可向
+`remote` 工具传入 `platform: "windows"`。
+
+远程命令（包括 Pi 的 `bash` 工具）使用 Windows PowerShell。用 `/remote cd PATH` 持久切换目录。
+文件工具支持盘符路径和相对路径，不支持 UNC 路径；只读取文本，编辑要求 UTF-8。
+如果命令超出 `cmd.exe` 的长度限制，请保存为脚本文件，再按路径执行。
 
 ### 服务器记忆
 

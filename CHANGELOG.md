@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Rel
 
 ### Added
 
-- None.
+- Add an opt-in Windows endpoint mode for PowerShell execution and drive-letter workspaces on native Windows OpenSSH servers.
 
 ### Changed
 

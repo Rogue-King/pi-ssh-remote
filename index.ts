@@ -48,9 +48,13 @@ import { quote, shellWords } from "./src/shell.ts";
 import { cacheId, parseSshCommand, type ParsedSsh } from "./src/ssh/config.ts";
 import { createSshAuthenticator, type SshCredentialCache } from "./src/ssh/auth.ts";
 import { jumpSocket, probeFingerprint } from "./src/ssh/connection.ts";
+import { windowsCommand, windowsDirectory, windowsMkdir, windowsPath, windowsRead, windowsSftpPath } from "./src/ssh/windows.ts";
+
+type RemotePlatform = "posix" | "windows";
 
 interface RemoteState extends ParsedSsh {
   client: SshClient;
+  platform: RemotePlatform;
   cwd: string;
   unavailableCwd?: string;
 }
@@ -61,6 +65,7 @@ interface CredentialCache extends SshCredentialCache {
 
 interface RemoteEndpointConfig {
   sshCommand?: string;
+  platform?: RemotePlatform;
   remoteCwd?: string;
   forwards?: string[];
   note?: string;
@@ -198,8 +203,9 @@ function parseRemoteTimeout(value: unknown): number {
   return seconds;
 }
 
-function withRemoteTimeout(command: string, timeoutSeconds: number): string {
-  return `timeout --signal=TERM --kill-after=5s ${timeoutSeconds}s bash -lc ${quote(command)}`;
+function withRemoteTimeout(command: string, timeoutSeconds: number, platform: RemotePlatform = "posix", cwd?: string): string {
+  if (platform === "windows") return windowsCommand(command, timeoutSeconds, cwd);
+  return `timeout --signal=TERM --kill-after=5s ${timeoutSeconds}s bash -lc ${quote(cwd === undefined ? command : `cd -- ${quote(cwd)} && ${command}`)}`;
 }
 
 function configuredDisplayLines(config = loadRemoteConfig()): number {
@@ -309,6 +315,7 @@ const REMOTE_TOP_LEVEL_COMPLETIONS: AutocompleteItem[] = [
 const REMOTE_CONFIG_COMPLETIONS: AutocompleteItem[] = [
   { value: "note", label: "note", description: "Set or clear the endpoint note" },
   { value: "cwd", label: "cwd", description: "Set the default remote working directory" },
+  { value: "platform", label: "platform", description: "Set the endpoint platform (posix or windows)" },
   { value: "forward", label: "forward", description: "Persist port-forward mappings" },
   { value: "display-lines", label: "display-lines", description: "Set collapsed command preview lines" },
   { value: "read-max-lines", label: "read-max-lines", description: "Set remote read line budget" },
@@ -512,7 +519,8 @@ function memoryManagementPrompt(remote: RemoteState): string {
 }
 
 function remoteWorkspacePrompt(remote: RemoteState): string {
-  return `SSH workspace: ${endpointDisplayLabel(remote, remote.cwd)}. The standard read, write, edit, and bash tools and user shell commands operate directly in this workspace.`;
+  const shell = remote.platform === "windows" ? " The bash tool and direct commands execute Windows PowerShell, not Bash. Use Windows paths and the remote chdir action for persistent directory changes." : "";
+  return `SSH workspace: ${endpointDisplayLabel(remote, remote.cwd)}. The standard read, write, edit, and bash tools and user shell commands operate directly in this workspace.${shell}`;
 }
 
 /** Renders prompt sections as tagged blocks for hosts that expose only the rendered system prompt. */
@@ -728,38 +736,21 @@ function renderRemoteControlResult(result: any, expanded: boolean, theme: any): 
   };
 }
 
-function execRemote(
+async function execRemote(
   client: SshClient,
   command: string,
-  allowFailure = false,
-  timeoutSeconds = DEFAULT_REMOTE_TIMEOUT_SECONDS,
+  platform: RemotePlatform = "posix",
+  cwd?: string,
+  signal?: AbortSignal,
 ): Promise<Buffer> {
-  const resolvedTimeout = parseRemoteTimeout(timeoutSeconds);
-  return new Promise((resolve, reject) => {
-    client.exec(withRemoteTimeout(command, resolvedTimeout), (error, stream) => {
-      if (error) return reject(error);
-      const stdout: Buffer[] = [];
-      const stderr: Buffer[] = [];
-      let locallyTimedOut = false;
-      const timer = setTimeout(() => {
-        locallyTimedOut = true;
-        stream.close();
-      }, (resolvedTimeout + 8) * 1000);
-      const cleanup = () => clearTimeout(timer);
-      stream.on("data", (chunk: Buffer) => stdout.push(chunk));
-      stream.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
-      stream.once("error", (streamError: Error) => {
-        cleanup();
-        reject(streamError);
-      });
-      stream.on("close", (code: number | null) => {
-        cleanup();
-        if (locallyTimedOut || code === 124 || code === 137) reject(new Error(`Remote command timed out after ${resolvedTimeout} seconds`));
-        else if (!allowFailure && code !== 0) reject(new Error(Buffer.concat(stderr).toString().trim() || `Remote command exited with code ${code}`));
-        else resolve(Buffer.concat(stdout));
-      });
-    });
-  });
+  const seconds = DEFAULT_REMOTE_TIMEOUT_SECONDS;
+  const stdout: Buffer[] = [];
+  const stderr: Buffer[] = [];
+  const stream = await openAbortableExec(client, withRemoteTimeout(command, seconds, platform, cwd), signal);
+  const { code, timedOut } = await runExecChannel(stream, seconds, (chunk) => stdout.push(chunk), (chunk) => stderr.push(chunk), signal);
+  if (timedOut || code === 124 || code === 137) throw new Error(`Remote command timed out after ${seconds} seconds`);
+  if (code !== 0) throw new Error(Buffer.concat(stderr).toString().trim() || `Remote command exited with code ${code}`);
+  return Buffer.concat(stdout);
 }
 
 const abortedError = (): Error => new Error("aborted");
@@ -805,12 +796,13 @@ function runExecChannel(
   signal?: AbortSignal,
 ): Promise<{ code: number | null; timedOut: boolean }> {
   return new Promise((resolve, reject) => {
-    let timedOut = false;
     let settled = false;
     const timer = setTimeout(() => {
-      timedOut = true;
-      stream.close();
-    }, (timeoutSeconds + 8) * 1000);
+      settle(() => {
+        try { stream.close(); } catch { /* channel may already be gone */ }
+        resolve({ code: null, timedOut: true });
+      });
+    }, Math.min((timeoutSeconds + 8) * 1000, 2_147_483_647));
     const settle = (finish: () => void) => {
       if (settled) return;
       settled = true;
@@ -828,7 +820,7 @@ function runExecChannel(
     stream.stderr.on("data", onStderr);
     stream.once("error", (error: Error) => settle(() => reject(error)));
     stream.on("close", (code: number | null) => settle(() =>
-      signal?.aborted ? reject(abortedError()) : resolve({ code, timedOut })));
+      signal?.aborted ? reject(abortedError()) : resolve({ code, timedOut: false })));
     if (signal?.aborted) abort();
     else signal?.addEventListener("abort", abort, { once: true });
   });
@@ -840,10 +832,12 @@ async function execRemoteLimited(
   timeoutSeconds: number,
   maxLines: number,
   maxBytes: number,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  platform: RemotePlatform,
+  cwd: string,
 ): Promise<ReturnType<RemoteExecAccumulator["finish"]>> {
   const resolvedTimeout = parseRemoteTimeout(timeoutSeconds);
-  const stream = await openAbortableExec(client, withRemoteTimeout(command, resolvedTimeout), signal);
+  const stream = await openAbortableExec(client, withRemoteTimeout(command, resolvedTimeout, platform, cwd), signal);
   const accumulator = new RemoteExecAccumulator(maxLines, maxBytes);
   let result: { code: number | null; timedOut: boolean };
   try {
@@ -934,6 +928,11 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
   const configuredCwd = (command: string): string =>
     endpointConfig(loadRemoteConfig(), command).remoteCwd || FALLBACK_REMOTE_CWD;
 
+  const configuredPlatform = (command: string): RemotePlatform =>
+    endpointConfig(loadRemoteConfig(), command).platform === "windows" ? "windows" : "posix";
+  const configurePlatform = (command: string, platform: RemotePlatform) => {
+    if (configuredPlatform(command) !== platform) saveEndpointConfig(command, { platform, remoteCwd: undefined });
+  };
   const configuredForwards = (command: string): string[] =>
     endpointConfig(loadRemoteConfig(), command).forwards ?? [];
 
@@ -942,7 +941,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     // While disconnected the prompt carries only this non-actionable status line: the remembered route
     // belongs to the user's /remote command, not to the model (#13).
     if (!remote) return state;
-    return `${state}\nSSH command: ${remote.command}\nRemote cwd: ${remote.cwd}\nResume: remote(action="reconnect")`;
+    return `${state}\nSSH command: ${remote.command}\nRemote cwd: ${remote.cwd}\nRemote platform: ${remote.platform}\nResume: remote(action="reconnect")`;
   };
 
   const connectionResult = (summary: string, extra: Record<string, unknown> = {}) => ({
@@ -1141,21 +1140,31 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     }
   };
 
+  const resolveDirectory = async (client: SshClient, platform: RemotePlatform, target: string, cwd?: string): Promise<string> => {
+    if (platform === "windows") {
+      const requested = target === FALLBACK_REMOTE_CWD ? target : windowsPath(cwd ?? "", target);
+      const script = `Set-Location -LiteralPath ${windowsDirectory(requested)}\n(Get-Location).ProviderPath`;
+      return windowsPath("", (await execRemote(client, script, platform)).toString("utf8").trim());
+    }
+    const cd = target === FALLBACK_REMOTE_CWD ? "cd -- ~" : `cd -- ${quote(target)}`;
+    return (await execRemote(client, `${cd} && pwd -P`, platform, cwd)).toString().trim();
+  };
+
   const establish = async (parsed: ParsedSsh, cwd: string, ctx?: any): Promise<RemoteState> => {
     let client: SshClient | undefined;
     try {
       client = await connectRoute(parsed, ctx);
-      const cdCommand = cwd === FALLBACK_REMOTE_CWD ? "cd -- ~" : `cd -- ${quote(cwd)}`;
+      const platform = configuredPlatform(parsed.command);
       let resolved: string;
       let unavailableCwd: string | undefined;
       try {
-        resolved = (await execRemote(client, `${cdCommand} && pwd -P`)).toString().trim();
+        resolved = await resolveDirectory(client, platform, cwd);
       } catch (error) {
         if (cwd === FALLBACK_REMOTE_CWD) throw error;
         unavailableCwd = cwd;
-        resolved = (await execRemote(client, "cd -- ~ && pwd -P")).toString().trim();
+        resolved = await resolveDirectory(client, platform, FALLBACK_REMOTE_CWD);
       }
-      const state = { ...parsed, client, cwd: resolved, ...(unavailableCwd ? { unavailableCwd } : {}) };
+      const state = { ...parsed, client, platform, cwd: resolved, ...(unavailableCwd ? { unavailableCwd } : {}) };
       attachClient(state);
       return state;
     } catch (error) {
@@ -1182,7 +1191,8 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     reconnectPromise = (async () => {
       const savedForwards = credentialCache.resume?.forwards ?? [];
       const oldClient = remote?.client;
-      const next = await establish(parsed, source.cwd);
+      const cwd = remote && remote.platform !== configuredPlatform(parsed.command) ? configuredCwd(parsed.command) : source.cwd;
+      const next = await establish(parsed, cwd);
       remote = next;
       routeRemoteTools = resumeRouting;
       lastCommand = parsed.command;
@@ -1219,11 +1229,8 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
   const changeRemoteCwd = async (requested: string, ctx: any): Promise<string> => {
     if (!remote) throw new Error("SSH remote is not connected");
     const target = requested.trim() || FALLBACK_REMOTE_CWD;
-    const targetCommand = target === FALLBACK_REMOTE_CWD ? "cd -- ~" : `cd -- ${quote(target)}`;
-    const resolved = (await withReconnect((client) => execRemote(
-      client,
-      `cd -- ${quote(remote!.cwd)} && ${targetCommand} && pwd -P`,
-    ))).toString().trim();
+    const { platform, cwd } = remote;
+    const resolved = await withReconnect((client) => resolveDirectory(client, platform, target, cwd));
     remote.cwd = resolved;
     lastCommand = remote.command;
     lastCwd = resolved;
@@ -1407,11 +1414,23 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
   const isTextMimeType = (mime: string): boolean =>
     mime.startsWith("text/") || /\/(?:json|ld\+json|xml|javascript|x-sh|x-shellscript|x-empty)$/.test(mime);
 
-  const remoteReadOps = (): ReadOperations => ({
-    readFile: (path) => withReconnect((client) => withSftp(client, (sftp) =>
-      new Promise<Buffer>((resolve, reject) => sftp.readFile(mapPath(path), (error, data) => error ? reject(error) : resolve(data))))),
+  const windowsFilePath = (path: string): string | undefined =>
+    remote?.platform === "windows" ? windowsPath(remote.cwd, path.replace(/^@/, "")) : undefined;
+
+  const remoteReadOps = (windowsFile?: string): ReadOperations => ({
+    readFile: (path) => withReconnect((client) => withSftp(client, async (sftp) => {
+      const data = await new Promise<Buffer>((resolve, reject) =>
+        sftp.readFile(windowsFile === undefined ? mapPath(path) : windowsSftpPath(windowsFile), (error, data) => error ? reject(error) : resolve(data)));
+      // Pi edits UTF-8. Reject other encodings rather than rewriting their contents as replacement characters.
+      if (windowsFile !== undefined) {
+        if (data.includes(0)) throw new Error("Windows remote edit requires a UTF-8 text file");
+        try { new TextDecoder("utf-8", { fatal: true }).decode(data); }
+        catch { throw new Error("Windows remote edit requires a UTF-8 text file"); }
+      }
+      return data;
+    })),
     access: (path) => withReconnect((client) => withSftp(client, (sftp) =>
-      new Promise<void>((resolve, reject) => sftp.stat(mapPath(path), (error) => error ? reject(error) : resolve())))),
+      new Promise<void>((resolve, reject) => sftp.stat(windowsFile === undefined ? mapPath(path) : windowsSftpPath(windowsFile), (error) => error ? reject(error) : resolve())))),
     detectImageMimeType: async (path) => {
       const mime = await detectRemoteMimeType(path);
       return mime && ["image/jpeg", "image/png", "image/gif", "image/webp"].includes(mime) ? mime : null;
@@ -1420,15 +1439,18 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
 
   const executeRemoteRead = async (id: string, params: any, signal: AbortSignal | undefined, update: any, ctx: any) => {
     if (signal?.aborted) throw new Error("aborted");
-    const path = remotePath(params.path);
-    await withReconnect((client) => withSftp(client, (sftp) =>
-      new Promise<void>((resolve, reject) => sftp.stat(path, (error) => error ? reject(error) : resolve()))));
-    const mime = await detectRemoteMimeType(path);
-    if (mime && ["image/jpeg", "image/png", "image/gif", "image/webp"].includes(mime)) {
-      const result = await withContext(createReadTool(localCwd, { operations: remoteReadOps() })).execute(id, params, signal, update, remoteToolContext(ctx));
-      return limitRemoteToolResult(result, "read", params.offset ?? 1);
+    const windowsFile = windowsFilePath(params.path);
+    const path = windowsFile ?? remotePath(params.path);
+    if (windowsFile === undefined) {
+      await withReconnect((client) => withSftp(client, (sftp) =>
+        new Promise<void>((resolve, reject) => sftp.stat(path, (error) => error ? reject(error) : resolve()))));
+      const mime = await detectRemoteMimeType(path);
+      if (mime && ["image/jpeg", "image/png", "image/gif", "image/webp"].includes(mime)) {
+        const result = await withContext(createReadTool(localCwd, { operations: remoteReadOps() })).execute(id, params, signal, update, remoteToolContext(ctx));
+        return limitRemoteToolResult(result, "read", params.offset ?? 1);
+      }
+      if (mime && !isTextMimeType(mime)) throw new Error(`Refusing to read remote binary file as text (${mime}): ${params.path}`);
     }
-    if (mime && !isTextMimeType(mime)) throw new Error(`Refusing to read remote binary file as text (${mime}): ${params.path}`);
 
     const limits = configuredOutputLimits();
     const startLine = Math.max(1, Math.floor(Number(params.offset ?? 1)));
@@ -1436,8 +1458,11 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     const linesToFetch = Math.min(requestedLines, limits.readMaxLines) + 1;
     const endLine = startLine + linesToFetch - 1;
     const transferBytes = Math.min(DEFAULT_MAX_BYTES, limits.readMaxBytes + OUTPUT_FOOTER_RESERVE_BYTES + 4096);
-    const command = `sed -n '${startLine},${endLine}p' ${quote(path)} | head -c ${transferBytes}`;
-    const output = await withReconnect((client) => execRemote(client, command, false, DEFAULT_REMOTE_TIMEOUT_SECONDS));
+    // shortcut: Windows read is text-only; add wire-level image detection if Windows image previews are needed.
+    const command = windowsFile === undefined
+      ? `sed -n '${startLine},${endLine}p' ${quote(path)} | head -c ${transferBytes}`
+      : windowsRead(path, startLine, linesToFetch, transferBytes);
+    const output = await withReconnect((client) => execRemote(client, command, windowsFile === undefined ? "posix" : "windows", undefined, signal), signal);
     if (signal?.aborted) throw new Error("aborted");
     if (!output.length && startLine > 1) throw new Error(`Offset ${startLine} is beyond end of remote file`);
     const result = {
@@ -1447,23 +1472,28 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     return limitRemoteToolResult(result, "read", startLine, Math.min(requestedLines, limits.readMaxLines));
   };
 
-  const remoteWriteOps = (): WriteOperations => ({
+  const remoteWriteOps = (windowsFile?: string): WriteOperations => ({
     writeFile: (path, content) => withReconnect((client) => withSftp(client, (sftp) =>
-      new Promise<void>((resolve, reject) => sftp.writeFile(mapPath(path), content, (error) => error ? reject(error) : resolve())))),
-    mkdir: async (path) => { await withReconnect((client) => execRemote(client, `mkdir -p -- ${quote(mapPath(path))}`)); },
+      new Promise<void>((resolve, reject) => sftp.writeFile(windowsFile === undefined ? mapPath(path) : windowsSftpPath(windowsFile), content, (error) => error ? reject(error) : resolve())))),
+    mkdir: async (path) => {
+      await withReconnect((client) => windowsFile === undefined
+        ? execRemote(client, `mkdir -p -- ${quote(mapPath(path))}`)
+        : execRemote(client, windowsMkdir(windowsFile), "windows"));
+    },
   });
 
-  const remoteEditOps = (): EditOperations => {
-    const read = remoteReadOps();
-    const write = remoteWriteOps();
+  const remoteEditOps = (windowsFile?: string): EditOperations => {
+    const read = remoteReadOps(windowsFile);
+    const write = remoteWriteOps(windowsFile);
     return { readFile: read.readFile, access: read.access, writeFile: write.writeFile };
   };
 
   const remoteBashOps = (): BashOperations => ({
     exec: async (command, cwd, { onData, signal, timeout }) => {
       const timeoutSeconds = parseRemoteTimeout(timeout ?? DEFAULT_REMOTE_TIMEOUT_SECONDS);
-      const remoteCommand = withRemoteTimeout(command, timeoutSeconds);
-      const full = `cd -- ${quote(mapPath(cwd))} && ${remoteCommand}`;
+      const full = remote?.platform === "windows"
+        ? withRemoteTimeout(command, timeoutSeconds, remote.platform, remote.cwd)
+        : `cd -- ${quote(mapPath(cwd))} && ${withRemoteTimeout(command, timeoutSeconds)}`;
       const stream = await withReconnect((client) => openAbortableExec(client, full, signal), signal);
       const { code, timedOut } = await runExecChannel(stream, timeoutSeconds, onData, onData, signal);
       if (timedOut || code === 124 || code === 137) throw new Error(`timeout:${timeoutSeconds}`);
@@ -1491,14 +1521,14 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     ...localWrite,
     description: `${localWrite.description} ${REMOTE_FILE_TOOL_ROUTING_DESCRIPTION}`,
     execute: (id, params, signal, update, ctx) => remote && routeRemoteTools && !targetsLocalServerMemory(params.path)
-      ? withContext(createWriteTool(localCwd, { operations: remoteWriteOps() })).execute(id, params, signal, update, remoteToolContext(ctx))
+      ? withContext(createWriteTool(localCwd, { operations: remoteWriteOps(windowsFilePath(params.path)) })).execute(id, params, signal, update, remoteToolContext(ctx))
       : localWrite.execute(id, params, signal, update, ctx),
   });
   pi.registerTool({
     ...localEdit,
     description: `${localEdit.description} ${REMOTE_FILE_TOOL_ROUTING_DESCRIPTION}`,
     execute: (id, params, signal, update, ctx) => remote && routeRemoteTools && !targetsLocalServerMemory(params.path)
-      ? withContext(createEditTool(localCwd, { operations: remoteEditOps() })).execute(id, params, signal, update, remoteToolContext(ctx))
+      ? withContext(createEditTool(localCwd, { operations: remoteEditOps(windowsFilePath(params.path)) })).execute(id, params, signal, update, remoteToolContext(ctx))
       : localEdit.execute(id, params, signal, update, ctx),
   });
   pi.registerTool({
@@ -1529,6 +1559,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     parameters: Type.Object({
       action: StringEnum(["connect", "reconnect", "status", "disconnect", "forget", "forward", "unforward", "exec", "chdir", "note", "memory"] as const),
       command: Type.Optional(Type.String({ description: "SSH command for connect, such as ssh root@host -p 22, ssh -i ~/.ssh/id_ed25519 root@host, or ssh -J user@jump:22 root@host; optionally selects the endpoint for note or memory" })),
+      platform: Type.Optional(StringEnum(["posix", "windows"] as const, { description: "Set the endpoint platform on connect; omit to keep its saved setting (default: posix)" })),
       note: Type.Optional(Type.String({ description: "Endpoint note for the note action; omit or use an empty string to clear it" })),
       cwd: Type.Optional(Type.String({ description: "Remote working directory; required for chdir, and a one-command override for exec" })),
       forwards: Type.Optional(Type.String({ description: "Space-separated LOCAL_PORT:REMOTE_HOST:REMOTE_PORT mappings; defaults to ssh-remote-config.json" })),
@@ -1610,7 +1641,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       if (params.action === "exec") {
         const state = await untilAborted(ensureConnected(ctx), signal);
         if (!params.remoteCommand) throw new Error("remoteCommand is required for exec");
-        const cdTarget = params.cwd === undefined ? standaloneCdTarget(params.remoteCommand) : undefined;
+        const cdTarget = state.platform === "posix" && params.cwd === undefined ? standaloneCdTarget(params.remoteCommand) : undefined;
         if (cdTarget !== undefined) {
           const resolved = await changeRemoteCwd(cdTarget, ctx);
           return { content: [{ type: "text", text: resolved }], details: { connected: true, cwd: resolved } };
@@ -1620,11 +1651,13 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
         const limits = configuredOutputLimits();
         const formatted = await withReconnect((client) => execRemoteLimited(
           client,
-          `cd -- ${quote(params.cwd ?? state.cwd)} && ${params.remoteCommand}`,
+          params.remoteCommand,
           timeoutSeconds,
           limits.execMaxLines,
           limits.execMaxBytes,
           signal,
+          state.platform,
+          state.platform === "windows" && params.cwd !== undefined && params.cwd !== "~" ? windowsPath(state.cwd, params.cwd) : params.cwd ?? state.cwd,
         ), signal);
         return limitRemoteToolResult({
           content: [{ type: "text", text: formatted.text }],
@@ -1642,6 +1675,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       }
       const command = params.command || lastCommand || activeSshCommand();
       if (!command) throw new Error(`No SSH endpoint configured. Set ${REMOTE_CONFIG_FILE} or pass command.`);
+      if (params.platform) configurePlatform(command, params.platform);
       const state = await connectInteractive(command, ctx, params.cwd ?? configuredCwd(command));
       if (!state) return connectionErrorResult(lastConnectionError || "SSH remote connection was cancelled or failed");
       return connectionResult(`Connected: ${endpointDisplayLabel(state, state.cwd)}`);
@@ -1655,7 +1689,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
   });
 
   pi.registerCommand("remote", {
-    description: "Connect over SSH and manage endpoints: /remote | ssh USER@HOST [-p PORT] [-i KEY] [-J [USER@]JUMP[:PORT][,...]] | memory | config | use USER@HOST:PORT | config note TEXT|--clear | config cwd PATH | config display-lines N | config read-max-lines|read-max-bytes|exec-max-lines|exec-max-bytes|turn-max-bytes N | forward [MAPPINGS] | unforward | exec [--timeout SECONDS] [--lines N] COMMAND | cd PATH | status | reload | disconnect | forget",
+    description: "Connect over SSH and manage endpoints: /remote | ssh [--windows] USER@HOST [-p PORT] [-i KEY] [-J [USER@]JUMP[:PORT][,...]] | memory | config | use USER@HOST:PORT | config note TEXT|--clear | config cwd PATH | config platform posix|windows | config display-lines N | config read-max-lines|read-max-bytes|exec-max-lines|exec-max-bytes|turn-max-bytes N | forward [MAPPINGS] | unforward | exec [--timeout SECONDS] [--lines N] COMMAND | cd PATH | status | reload | disconnect | forget",
     getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => getRemoteArgumentCompletions(prefix),
     handler: async (args, ctx) => {
       const input = args.trim().replace(/^\/?remote(?:\s+|$)/i, "").trim();
@@ -1676,7 +1710,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
               memory = `invalid JSON (${path}: ${(error as Error).message})`;
             }
           }
-          return `${active} ${key}\n    note: ${endpoint.note || "none"}\n    memory: ${memory}\n    SSH: ${endpoint.sshCommand}\n    cwd: ${endpoint.remoteCwd || FALLBACK_REMOTE_CWD}\n    forward: ${endpoint.forwards?.join(", ") || "none"}`;
+          return `${active} ${key}\n    note: ${endpoint.note || "none"}\n    memory: ${memory}\n    SSH: ${endpoint.sshCommand}\n    platform: ${endpoint.platform || "posix"}\n    cwd: ${endpoint.remoteCwd || FALLBACK_REMOTE_CWD}\n    forward: ${endpoint.forwards?.join(", ") || "none"}`;
         });
         const limits = configuredOutputLimits(config);
         ctx.ui.notify(`SSH remote configuration: ${REMOTE_CONFIG_FILE}\nDisplay lines: ${configuredDisplayLines(config)}\nRead output: ${limits.readMaxLines} lines / ${formatSize(limits.readMaxBytes)}\nExec output: ${limits.execMaxLines} lines / ${formatSize(limits.execMaxBytes)}\nPer-turn output: ${formatSize(limits.turnMaxBytes)}\n${rows.join("\n") || "No saved endpoints"}`, "info");
@@ -1684,9 +1718,11 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       }
       if (/^ssh\s+/i.test(input)) {
         const sshArguments = input.replace(/^ssh\s+/i, "").trim();
-        const command = `ssh ${sshArguments}`;
+        const windows = /^--windows(?:\s|$)/i.test(sshArguments);
+        const command = `ssh ${windows ? sshArguments.replace(/^--windows\s*/i, "") : sshArguments}`;
         try { parseSshCommand(command); }
         catch (error) { ctx.ui.notify((error as Error).message, "error"); return; }
+        if (windows) configurePlatform(command, "windows");
         saveEndpointConfig(command, {}, true);
         lastCommand = command;
         await connectInteractive(command, ctx);
@@ -1744,6 +1780,16 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
         } catch (error) {
           ctx.ui.notify(`Invalid server-memory JSON at ${path}: ${(error as Error).message}`, "error");
         }
+        return;
+      }
+      if (/^config\s+platform(?:\s|$)/i.test(input)) {
+        const platform = input.replace(/^config\s+platform\s*/i, "").trim().toLowerCase();
+        if (platform !== "posix" && platform !== "windows") { ctx.ui.notify("Use /remote config platform posix|windows", "error"); return; }
+        const command = lastCommand || activeSshCommand();
+        if (!command) { ctx.ui.notify("Configure an SSH endpoint first", "error"); return; }
+        configurePlatform(command, platform);
+        lastCwd = configuredCwd(command);
+        ctx.ui.notify(`SSH endpoint platform: ${platform}; reconnect to apply`, "info");
         return;
       }
       if (/^config\s+display-lines\s+/i.test(input)) {
@@ -1829,10 +1875,13 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
           const limits = configuredOutputLimits();
           const formatted = await withReconnect((client) => execRemoteLimited(
             client,
-            `cd -- ${quote(state.cwd)} && ${execInput}`,
+            execInput,
             timeoutSeconds,
             limits.execMaxLines,
             limits.execMaxBytes,
+            undefined,
+            state.platform,
+            state.cwd,
           ));
           const preview = previewRemoteOutput(formatted.content, displayLines);
           const omitted = formatted.truncation.totalLines > displayLines
@@ -1941,7 +1990,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
   });
   pi.on("user_bash", async (event, ctx) => {
     if (!remote || !routeRemoteTools) return undefined;
-    const cdTarget = standaloneCdTarget(event.command);
+    const cdTarget = remote.platform === "posix" ? standaloneCdTarget(event.command) : undefined;
     if (cdTarget === undefined) return { operations: remoteBashOps() };
     try {
       const resolved = await changeRemoteCwd(cdTarget, ctx);
